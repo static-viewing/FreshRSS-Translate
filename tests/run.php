@@ -1,7 +1,7 @@
 <?php
 /**
- * CLI test for the HTTP helper, circuit breaker and time budget. Not loaded by the extension.
- * Usage: php tests/run.php   (starts its own `php -S` mock server; takes ~25 s because of the timeout test)
+ * CLI test for the HTTP helper, circuit breaker and per-user time budget. Not loaded by the extension.
+ * Usage: php tests/run.php   (starts its own `php -S` mock server; takes ~50 s because of the timeout tests)
  */
 declare(strict_types=1);
 
@@ -17,6 +17,11 @@ class StubUserConf {
     public function save(): bool { return true; }
 }
 class FreshRSS_Context { public static ?StubUserConf $user_conf = null; }
+/** Like Minz_User: the cron script calls Minz_User::change() (via FreshRSS_Context::initUser()) per user. */
+class Minz_User {
+    public static ?string $current = 'alice';
+    public static function name(): ?string { return self::$current; }
+}
 abstract class Minz_Extension {
     protected function registerHook(string $name, $fn): void {}
 }
@@ -54,7 +59,7 @@ function freePort(): int {
 $port = freePort();
 $refusedPort = freePort();   // nothing listens here
 // Several workers: the /slow handler keeps sleeping after the client gave up, and must not block later tests.
-$cmd = sprintf('PHP_CLI_SERVER_WORKERS=4 MOCK_HITS_FILE=%s exec %s -S 127.0.0.1:%d %s',
+$cmd = sprintf('PHP_CLI_SERVER_WORKERS=8 MOCK_HITS_FILE=%s exec %s -S 127.0.0.1:%d %s',
     escapeshellarg($hitsFile), escapeshellarg(PHP_BINARY), $port, escapeshellarg(__DIR__ . '/mock_server.php'));
 $server = proc_open($cmd, [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
 register_shutdown_function(function () use ($server, $logFile, $hitsFile) {
@@ -171,7 +176,45 @@ useLibre("$base/slow");
 $t0 = microtime(true);
 $out = $c->translate('Slow title', 'nl', false, 20);
 $dt = microtime(true) - $t0;
-check('timeout: original text, not retried (1 request, ~10 s)', $out === 'Slow title' && $dt < 11.5, sprintf('%.1f s', $dt));
+check('first-request timeout: retried once (cold start), original text', $out === 'Slow title' && hits() === 2 && $dt >= 19.5 && $dt < 22,
+    sprintf('%d requests, %.1f s', hits(), $dt));
+check('first-request timeout: retry logged', countLog('first request of this run timed out, retrying once') === 1);
+resetHits();
+$t0 = microtime(true);
+$out = $c->translate('Slow title 2', 'nl', false, 20);
+$dt = microtime(true) - $t0;
+check('later timeout: not retried (1 request, ~10 s)', $out === 'Slow title 2' && hits() === 1 && $dt < 11.5, sprintf('%.1f s', $dt));
+
+// =====================================================================
+echo "\n3b. Timeouts per type, cold start (test timeouts: title 1 s, content 2 s)\n";
+check('defaults: title 10 s, content 30 s', TranslateExtensionService::TITLE_TIMEOUT_SECONDS === 10
+    && TranslateExtensionService::CONTENT_TIMEOUT_SECONDS === 30);
+
+fresh();
+TranslateExtensionService::setTimeoutsForTesting(1.0, 2.0);
+useLibre("$base/delay15");
+$content = $c->translate('<p>Body</p>', 'nl', true, 20);
+$title = $c->translate('Title', 'nl', false, 20);
+check('1.5 s response: content (2 s timeout) OK, title (1 s timeout) times out', $content === 'NL[html]: <p>Body</p>' && $title === 'Title'
+    && hits() === 2 && countLog('Operation timed out') === 1, 'requests: ' . hits());
+
+fresh();
+TranslateExtensionService::setTimeoutsForTesting(1.0, 2.0);
+useLibre("$base/coldstart");
+$t0 = microtime(true);
+$out = $c->translate('Title', 'nl', false, 20);
+$dt = microtime(true) - $t0;
+check('cold start: first request times out, retry succeeds', $out === 'NL[text]: Title' && hits() === 2, sprintf('%d requests, %.1f s', hits(), $dt));
+check('cold start: logged as timeout + retry, not suspended', countLog('Operation timed out') === 1
+    && countLog('retrying once') === 1 && countLog('suspended') === 0, json_encode(logLines()));
+check('cold start: retry time counts towards the budget', TranslateExtensionService::spent() >= 1.4, sprintf('spent %.2f s', TranslateExtensionService::spent()));
+
+fresh();
+TranslateExtensionService::setTimeoutsForTesting(1.0, 2.0);
+useLibre("$base/slow3");
+for ($i = 1; $i <= 4; $i++) { $c->translate("T$i", 'nl', false, 20); }
+check('always slow: first call 2 requests, then 1 each, suspended after 3 calls', hits() === 4 && countLog('suspended') === 1
+    && countLog('retrying once') === 1, 'requests: ' . hits());
 
 // =====================================================================
 echo "\n4. Time budget\n";
@@ -182,8 +225,51 @@ $out = [];
 for ($i = 1; $i <= 5; $i++) { $out[] = $c->translate("T$i", 'nl', false, 20); }
 check('translations stop once 1 s budget is used up', $out === ['NL: T1', 'NL: T2', 'T3', 'T4', 'T5'], json_encode($out));
 check('no requests after budget exceeded', hits() === 2, 'requests: ' . hits());
-check('budget exceeded logged once', countLog('time budget of 1 s exceeded') === 1);
+check('budget used up logged once, with user name', countLog('time budget of 1 s used up for alice') === 1, logLines()[0] ?? '');
 check('TIME_BUDGET_SECONDS default is 60', TranslateExtensionService::TIME_BUDGET_SECONDS === 60);
+
+// The cron script refreshes all users in one process: a new user gets a fresh budget.
+resetHits();
+Minz_User::$current = 'bob';
+$out = [];
+for ($i = 1; $i <= 3; $i++) { $out[] = $c->translate("T$i", 'nl', false, 20); }
+check('user switch: next user gets a fresh budget', $out === ['NL: T1', 'NL: T2', 'T3'] && hits() === 2, json_encode($out));
+check('user switch: budget logged again for the new user', countLog('time budget of 1 s used up for bob') === 1);
+Minz_User::$current = 'alice';
+
+fresh();
+useLibre("$base/err500");
+for ($i = 1; $i <= 3; $i++) { $c->translate("T$i", 'nl', false, 20); }
+Minz_User::$current = 'bob';
+resetHits();
+$c->translate('T4', 'nl', false, 20);
+check('user switch: circuit breaker stays per process', hits() === 0 && countLog('suspended') === 1, 'requests: ' . hits());
+Minz_User::$current = 'alice';
+
+fresh();
+useLibre("$base/delay", ['TranslationTimeBudget' => '1']);
+$out = [];
+for ($i = 1; $i <= 4; $i++) { $out[] = $c->translate("T$i", 'nl', false, 20); }
+check('setting TranslationTimeBudget=1 is used', $out === ['NL: T1', 'NL: T2', 'T3', 'T4'], json_encode($out));
+check('TranslationTimeBudget: missing/0/text -> 60, capped at 900',
+    TranslateExtensionService::normalizeTimeBudget(null) === 60 && TranslateExtensionService::normalizeTimeBudget(0) === 60
+    && TranslateExtensionService::normalizeTimeBudget('abc') === 60 && TranslateExtensionService::normalizeTimeBudget('120') === 120
+    && TranslateExtensionService::normalizeTimeBudget(5000) === 900);
+
+fresh();
+useLibre("$base/slowcontent");
+TranslateExtensionService::setTimeBudgetForTesting(2.0);
+$ext = (new ReflectionClass('TranslateExtension'))->newInstanceWithoutConstructor();
+$titles = 0; $bodies = 0;
+for ($i = 1; $i <= 10; $i++) {
+    $e = $ext->translateEntry(new StubEntry(20, "Title $i", "<p>Body $i</p>"));
+    $titles += (int)str_starts_with($e->t, 'NL[text]');
+    $bodies += (int)str_starts_with($e->c, 'NL[html]');
+}
+check('slow content, 2 s budget: bodies stop at the 50% reserve, all 10 titles still translated',
+    $titles === 10 && $bodies === 2 && hits() === 12, "titles $titles, bodies $bodies, requests " . hits()
+    . sprintf(', spent %.2f s', TranslateExtensionService::spent()));
+check('CONTENT_BUDGET_RATIO is 0.5', TranslateExtensionService::CONTENT_BUDGET_RATIO === 0.5);
 
 // =====================================================================
 echo "\n5. Entry hook never throws, content setting\n";
@@ -218,6 +304,20 @@ check('TypeError inside translation: original text kept', $e->t === 'Hello' && c
     logLines()[0] ?? '');
 
 fresh();
+useLibre("$base/samelang");
+$e = $ext->translateEntry(new StubEntry(20, 'Nederlandse titel', '<p>Nederlandse tekst</p>'));
+check('detectedLanguage = target: content not requested (1 request), no failure logged',
+    $e->c === '<p>Nederlandse tekst</p>' && hits() === 1 && logLines() === [], 'requests: ' . hits() . ' ' . json_encode(logLines()));
+fresh();
+useLibre("$base/ok");
+$e = $ext->translateEntry(new StubEntry(20, 'English title', '<p>Body</p>'));
+check('detectedLanguage != target: content translated', $e->c === 'NL[html]: <p>Body</p>' && hits() === 2);
+check('language match uses the primary subtag', TranslateExtensionService::isSameLanguage('en', 'en-US')
+    && TranslateExtensionService::isSameLanguage('zh-Hans', 'zh') && TranslateExtensionService::isSameLanguage('NL', 'nl')
+    && !TranslateExtensionService::isSameLanguage('auto', 'auto') && !TranslateExtensionService::isSameLanguage(null, 'nl')
+    && !TranslateExtensionService::isSameLanguage('fa', 'nl'));
+
+fresh();
 FreshRSS_Context::$user_conf = new StubUserConf(['TranslateService' => 'google', 'TargetLanguage' => 'nl',
     'TranslateTitles' => [20 => '1'], 'DebugLogging' => '1']);
 $long = '<p>' . str_repeat('x', TranslateExtensionController::GOOGLE_MAX_CONTENT_CHARS) . '</p>';
@@ -225,6 +325,51 @@ $t0 = microtime(true);
 $out = $c->translate($long, 'nl', true, 20);
 check('google: content over 5,000 chars not sent, original kept', $out === $long
     && countLog('google: content too long') === 1 && countLog('google request') === 0 && microtime(true) - $t0 < 1);
+
+// =====================================================================
+echo "\n6. Run summary (one line per user)\n";
+fresh();
+Minz_User::$current = 'luuk';
+useLibre("$base/ok");
+TranslateExtensionService::setTimeBudgetForTesting(1.5);
+$ext->translateEntry(new StubEntry(20, 'One', '<p>A</p>'));        // title + body
+$ext->translateEntry(new StubEntry(20, 'Two', '<p>B</p>'));        // title + body
+$ext->translateEntry(new StubEntry(20, 'Three', ''));              // title only, empty body not counted
+$ext->translateEntry(new StubEntry(20, 'Four', '<p>' . str_repeat('x', TranslateExtension::MAX_CONTENT_CHARS) . '</p>'));  // body too long
+FreshRSS_Context::$user_conf->LibreApiUrl = "$base/samelang";
+$ext->translateEntry(new StubEntry(20, 'Vijf', '<p>Tekst</p>'));   // body skipped: same language
+FreshRSS_Context::$user_conf->LibreApiUrl = "$base/delay";       // 0.6 s each: 1.2 s > 0.75 s content reserve
+$ext->translateEntry(new StubEntry(20, 'Six', '<p>C</p>'));        // title + body (spent 1.2 s)
+$ext->translateEntry(new StubEntry(20, 'Seven', '<p>D</p>'));      // title (spent 1.8 s), body: budget
+$ext->translateEntry(new StubEntry(20, 'Eight', '<p>E</p>'));      // title: budget, body: budget
+FreshRSS_Context::$user_conf->LibreApiUrl = "$base/err429";
+TranslateExtensionService::setTimeBudgetForTesting(60.0);
+$ext->translateEntry(new StubEntry(20, 'Nine', '<p>F</p>'));       // title failed (429, suspends), body: suspended
+resetLog();
+$ext->logRunSummary([], 0);
+$expected = 'xTranslate: luuk: 7 titles and 3 bodies translated, 1 bodies skipped (same language), 3 skipped (budget), 1 failed'
+    . ', 1 skipped (service suspended), 1 bodies skipped (too long)';
+check('summary line counts every outcome', logLines() === [$expected], logLines()[0] ?? '(none)');
+echo "     " . (logLines()[0] ?? '') . "\n";
+resetLog();
+$ext->logRunSummary([], 0);
+check('CLI: summary logged even when nothing was translated', logLines() === ['xTranslate: luuk: 0 titles and 0 bodies translated, 0 bodies skipped (same language), 0 skipped (budget), 0 failed'],
+    logLines()[0] ?? '(none)');
+
+// Cron: user switch without the hook in between flushes the previous user's summary first
+fresh();
+useLibre("$base/ok");
+Minz_User::$current = 'luuk';
+$ext->translateEntry(new StubEntry(20, 'One', ''));
+Minz_User::$current = 'pbooknotes';
+$ext->translateEntry(new StubEntry(20, 'Two', ''));
+$ext->translateEntry(new StubEntry(20, 'Three', ''));
+$ext->logRunSummary([], 0);
+check('user switch: each user gets their own line', logLines() === [
+    'xTranslate: luuk: 1 titles and 0 bodies translated, 0 bodies skipped (same language), 0 skipped (budget), 0 failed',
+    'xTranslate: pbooknotes: 2 titles and 0 bodies translated, 0 bodies skipped (same language), 0 skipped (budget), 0 failed',
+], json_encode(logLines()));
+Minz_User::$current = 'alice';
 
 echo "\n" . ($failed === 0 ? "ALL TESTS PASSED" : "$failed TEST(S) FAILED") . "\n";
 exit($failed === 0 ? 0 : 1);

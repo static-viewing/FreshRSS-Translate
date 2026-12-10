@@ -50,8 +50,17 @@ Choose from three translation providers:
   left untranslated. With LibreTranslate, content is sent as HTML (`format: html`) so markup is kept.
   Google Translate only gets content up to 5,000 characters (it takes the text in the URL);
   longer articles keep their original body, titles are still translated.
+  If LibreTranslate or Google reports that the title is already in the target language, the body
+  is not sent at all (DeepLX doesn't report the source language, so it always gets the body).
+- **Time budget per refresh**: How long (in seconds, default 60, max. 900) the extension may spend
+  waiting for the translation service during one feed refresh. Only time spent on translation
+  requests counts, not the time FreshRSS needs to fetch feeds. The cron job refreshes all users in
+  one run; each user gets their own budget. Article content is only translated during the first
+  half of the budget; the second half is reserved for titles, which are much quicker. When the
+  budget is used up, the remaining articles keep their original text (they are not translated later).
 - **Debug logging**: Off by default. Failures are always logged as one short line starting with
-  `xTranslate:`. When on, request URLs, HTTP status and short (max. 200 characters)
+  `xTranslate:`, and every refresh ends with one summary line per user, for example
+  `xTranslate: luuk: 41 titles and 12 bodies translated, 4 bodies skipped (same language), 0 skipped (budget), 1 failed`. When on, request URLs, HTTP status and short (max. 200 characters)
   request/response snippets are logged too; these can contain article text.
 
 ## Notes
@@ -59,7 +68,9 @@ Choose from three translation providers:
 - When using DeeplX, ensure your instance is properly deployed and the API address is correct
 - Use translation services responsibly to avoid rate limiting or IP bans
 - All requests are made with PHP's cURL extension (always present, FreshRSS requires it) with a
-  3 s connect timeout and a 10 s total timeout.
+  3 s connect timeout and a total timeout of 10 s for titles and 30 s for article content.
+  If the very first request to a service in a refresh run times out, it is retried once, because
+  LibreTranslate loads a language model on first use. Other timeouts are not retried.
 - **TLS certificates are verified.** Older versions disabled certificate verification for
   LibreTranslate; this fork does not. If your LibreTranslate instance uses a self-signed
   certificate, either give it a certificate from a trusted CA (e.g. Let's Encrypt), add your
@@ -68,15 +79,25 @@ Choose from three translation providers:
 
 - If a translation service fails 3 times in a row (or answers HTTP 429/403), it is not called
   again for the rest of that feed refresh, and articles keep their original title and content.
-  Translation is also limited to 60 seconds per refresh run, so a slow or blocked service can
-  no longer stop feeds from being refreshed. Articles skipped this way are not translated later.
+  Translation time is also limited per user per refresh (see "Time budget per refresh"), so a
+  slow or blocked service can no longer stop feeds from being refreshed. A request that has
+  already started can run past the budget by at most its own timeout.
 
 ## Development
 
-`php tests/run.php` runs a CLI test of the HTTP helper, circuit breaker and time budget against
-a local `php -S` mock server (takes about 25 seconds). The tests are not loaded by the extension.
+`php tests/run.php` runs a CLI test of the HTTP helper, timeouts, circuit breaker and time budget against
+a local `php -S` mock server (takes about a minute). The tests are not loaded by the extension.
 
 ## Changelog
+
+### 0.2.0 (fork)
+- Time budget per user instead of per process (the cron job refreshes all users in one process),
+  counting only time spent on translation requests. New setting "Time budget per refresh" (default 60 s).
+- Article content only uses the first half of the budget; the rest is reserved for titles.
+- Content is not translated when LibreTranslate or Google detects the title is already in the target language.
+- Timeouts: 10 s for titles, 30 s for content. A timeout on the first request of a run is retried
+  once (LibreTranslate loads models on first use).
+- One summary line per user per refresh in the log.
 
 ### 0.1.0 (fork)
 - Use cURL instead of `file_get_contents()` for all requests (the `http://` stream wrapper was
